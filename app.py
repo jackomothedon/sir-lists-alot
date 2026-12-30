@@ -2,7 +2,7 @@
 All keys come from Render's Environment settings. Never put them in this file."""
 import base64, hmac, os, re, threading, time, urllib.parse
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import requests
 from flask import Flask, jsonify, request, send_from_directory, session
@@ -13,6 +13,8 @@ TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token"
 SCOPES = " ".join("https://api.ebay.com/oauth/api_scope" + s for s in
                   ("", "/sell.inventory", "/sell.account", "/sell.fulfillment"))
 CATEGORY = {"sports": "261328", "pokemon": "183454"}
+# Sales are counted from midnight Pacific on this day, when the first cards went up.
+SALES_START = "2026-12-29T08:00:00.000Z"
 PASSWORD = os.environ.get("APP_PASSWORD", "")
 
 app = Flask(__name__, static_folder=None)
@@ -349,11 +351,10 @@ def live():
 
 @app.get("/api/sales")
 def sales():
-    since = (datetime.now(timezone.utc) - timedelta(days=89)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     out, offset = [], 0
     while True:
         j = ebay("GET", "/fulfillment/v1/order",
-                 params={"filter": "creationdate:[" + since + "..]", "limit": 200, "offset": offset})
+                 params={"filter": "creationdate:[" + SALES_START + "..]", "limit": 200, "offset": offset})
         for o in j.get("orders", []):
             if (o.get("cancelStatus") or {}).get("cancelState") == "CANCELED" or \
                     o.get("orderPaymentStatus") == "FULLY_REFUNDED":
