@@ -25,7 +25,7 @@ label.f{display:grid;gap:6px;font-weight:600;font-size:14px}.f input,.f select,.
 </style></head><body>
 <main>
 <section id="login" hidden class="g16"><h1><img src="/icon.png" alt="">Sir Lists-a-Lot</h1>
-<form id="loginForm" style="display:grid;gap:14px"><label class="f">App password<input id="pw" type="password" autocomplete="current-password" required></label><button class="go">Sign in</button></form></section>
+<form id="loginForm" style="display:grid;gap:14px"><div style="display:grid;gap:6px"><label class="f" for="pw">App password</label><div class="f" style="position:relative"><input id="pw" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required style="padding-right:60px"><button type="button" id="eye" aria-label="Show password" aria-pressed="false" style="position:absolute;right:2px;top:1px;width:52px;min-height:48px;padding:0;border:0"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.600-7 10-7 10 7 10 7-3.600 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path id="slash" d="M4 4l16 16"/></svg></button></div></div><button class="go">Sign in</button></form></section>
 <section id="connect" hidden class="g16"><h1>Connect eBay</h1>
 <div>1. Open eBay and agree, using your seller account.</div><a class="btn" id="ebayLink" target="_blank" rel="noopener">Open eBay sign-in</a>
 <div>2. When it says you can close the page, copy its whole web address and paste it here.</div>
@@ -74,7 +74,9 @@ async function send(live){const buttons=[$('draftGo'),$('listGo')];if(!photos.fr
 buttons.forEach(x=>x.disabled=true);const was=$('listGo').textContent;$('listGo').textContent='Working…';fail('');try{const j=await api('card',{method:'POST',body:b});$('doneImg').src=URL.createObjectURL(photos.front);$('doneHead').textContent=j.live?"Hear ye! It's live.":'Draft saved.';$('doneText').textContent=$('title').value+', '+money(b.get('price'));$('seeIt').hidden=!j.id;if(j.id)$('seeIt').href='https://www.ebay.com/itm/'+encodeURIComponent(j.id);$('done').hidden=false}catch(e){fail(e)}buttons.forEach(x=>x.disabled=false);$('listGo').textContent=was}
 for(const k of ['name','set','number','team','parallel','rookie'])$(k).addEventListener('input',build);$('title').oninput=()=>{typed=$('title').value!=='';build()};$('price').oninput=shipNote;
 $('draftGo').onclick=()=>send(false);$('listGo').onclick=()=>send(true);$('addBtn').onclick=$('again').onclick=newCard;$('doneHome').onclick=$('toHome').onclick=()=>show('home');document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>show(b.dataset.go));
-$('loginForm').onsubmit=async e=>{e.preventDefault();try{await api('login',{method:'POST',json:{password:$('pw').value}});$('pw').value='';start()}catch(x){fail(x)}};
+function eye(on){$('pw').type=on?'text':'password';$('slash').style.display=on?'none':'';$('eye').setAttribute('aria-pressed',on);$('eye').setAttribute('aria-label',on?'Hide password':'Show password')}
+$('eye').onclick=()=>eye($('pw').type==='password');
+$('loginForm').onsubmit=async e=>{e.preventDefault();try{await api('login',{method:'POST',json:{password:$('pw').value}});$('pw').value='';eye(false);start()}catch(x){fail(x)}};
 $('connectGo').onclick=async()=>{try{fail('');token=(await api('connect',{method:'POST',json:{address:$('addr').value}})).token;$('addr').value='';$('saveToken').hidden=false}catch(e){fail(e)}};
 $('copyToken').onclick=async()=>{try{await navigator.clipboard.writeText(token);$('copyToken').textContent='Copied'}catch(e){prompt('Copy this:',token)}};
 async function start(){try{const s=await api('status');if(!s.signedIn)show('login');else if(!s.connected)openConnect();else show('home')}catch(e){fail(e)}}start();
