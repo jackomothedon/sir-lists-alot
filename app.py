@@ -2,7 +2,7 @@
 All keys come from Render's Environment settings. Never put them in this file."""
 import base64, hmac, os, re, threading, time, urllib.parse, zipfile
 import xml.etree.ElementTree as ET
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import requests
 from flask import Flask, jsonify, request, send_from_directory, session
@@ -12,6 +12,8 @@ API = "https://api.ebay.com/sell"
 TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token"
 SCOPES = " ".join("https://api.ebay.com/oauth/api_scope" + s for s in
                   ("", "/sell.inventory", "/sell.account", "/sell.fulfillment"))
+# Reading label costs needs one more permission, which eBay asks about separately.
+LABEL_SCOPE = "https://api.ebay.com/oauth/api_scope/sell.finances"
 CATEGORY = {"sports": "261328", "pokemon": "183454"}
 # Sales are counted from midnight Pacific on this day, when the first cards went up.
 SALES_START = "2026-12-29T08:00:00.000Z"
@@ -28,7 +30,8 @@ app.config.update(MAX_CONTENT_LENGTH=25 * 1024 * 1024, SESSION_COOKIE_HTTPONLY=T
                   PERMANENT_SESSION_LIFETIME=timedelta(days=60))
 
 lock = threading.Lock()
-tokens = {"refresh": os.environ.get("EBAY_REFRESH_TOKEN", "").strip(), "access": "", "until": 0}
+tokens = {"refresh": os.environ.get("EBAY_REFRESH_TOKEN", "").strip(), "access": "", "until": 0,
+          "labels": "", "labels_until": 0, "labels_ok": True}
 misses = []
 
 
@@ -101,10 +104,61 @@ def access():
         return tokens["access"]
 
 
+def label_access():
+    """A token that can read label costs, or None if eBay hasn't been asked for that permission."""
+    with lock:
+        if not tokens["refresh"] or not tokens["labels_ok"]:
+            return None
+        if time.time() > tokens["labels_until"]:
+            r = token_call({"grant_type": "refresh_token", "refresh_token": tokens["refresh"], "scope": LABEL_SCOPE})
+            if r.status_code != 200:
+                if r.status_code == 400 and "scope" in r.text:
+                    tokens["labels_ok"] = False
+                    return None
+                raise Problem("Label costs didn't load: " + reason(r), 502)
+            j = r.json()
+            tokens.update(labels=j["access_token"], labels_until=time.time() + int(j.get("expires_in", 7200)) - 300)
+        return tokens["labels"]
+
+
+def label_costs():
+    """What you paid for labels since SALES_START, as [(order id or None, cost)]. Refunded labels come back negative."""
+    token = label_access()
+    if not token:
+        return None
+    out, offset = [], 0
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    while True:
+        r = requests.get("https://apiz.ebay.com/sell/finances/v1/transaction", timeout=45,
+                         headers={"Authorization": "Bearer " + token, "X-EBAY-C-MARKETPLACE-ID": "EBAY_US"},
+                         params=[("filter", "transactionType:{SHIPPING_LABEL}"),
+                                 ("filter", "transactionDate:[" + SALES_START + ".." + now + "]"),
+                                 ("limit", 200), ("offset", offset)])
+        if r.status_code == 204:
+            return out
+        if r.status_code != 200:
+            raise Problem("Label costs didn't load: " + reason(r), 502)
+        j = r.json()
+        for t in j.get("transactions", []):
+            if t.get("transactionType") == "SHIPPING_LABEL":
+                cost = abs(float((t.get("amount") or {}).get("value", 0)))
+                out.append((t.get("orderId"), -cost if t.get("bookingEntry") == "CREDIT" else cost))
+        offset += 200
+        if offset >= int(j.get("total", 0)):
+            return out
+
+
 def reason(r):
     try:
         j = r.json()
-        found = [e.get("longMessage") or e.get("message") or "" for e in j.get("errors", [])]
+        found = []
+        for e in j.get("errors", []):
+            found.append(e.get("longMessage") or e.get("message") or "")
+            # eBay often puts the real cause in these extra notes.
+            for x in e.get("parameters") or []:
+                note = " ".join(re.sub(r"<[^>]*>", " ", str(x.get("value", ""))).split())
+                if len(note) > 3 and note not in " ".join(found):
+                    found.append("[" + note[:400] + "]")
         return " ".join(x for x in found if x) or j.get("error_description") or "error " + str(r.status_code)
     except ValueError:
         return "error " + str(r.status_code)
@@ -224,7 +278,8 @@ def logout():
 def connect_link():
     return jsonify(url="https://auth.ebay.com/oauth2/authorize?" + urllib.parse.urlencode({
         "client_id": env("EBAY_APP_ID"), "response_type": "code",
-        "redirect_uri": env("EBAY_RUNAME"), "scope": SCOPES}))
+        "redirect_uri": env("EBAY_RUNAME"),
+        "scope": SCOPES + (" " + LABEL_SCOPE if request.args.get("labels") == "1" else "")}))
 
 
 @app.post("/api/connect")
@@ -237,7 +292,8 @@ def connect():
     if r.status_code != 200:
         raise Problem("eBay sign-in failed: " + reason(r) + ". The code only lasts 5 minutes, so try again.")
     with lock:
-        tokens.update(refresh=r.json()["refresh_token"], access="", until=0)
+        tokens.update(refresh=r.json()["refresh_token"], access="", until=0, labels="", labels_until=0,
+                      labels_ok=True)
     return jsonify(ok=True, token=tokens["refresh"])
 
 
@@ -444,11 +500,12 @@ def live():
 
 @app.get("/api/sales")
 def sales():
-    out, offset = [], 0
+    out, offset, known = [], 0, set()
     while True:
         j = ebay("GET", "/fulfillment/v1/order",
                  params={"filter": "creationdate:[" + SALES_START + "..]", "limit": 200, "offset": offset})
         for o in j.get("orders", []):
+            known.add(o.get("orderId"))
             if (o.get("cancelStatus") or {}).get("cancelState") == "CANCELED" or \
                     o.get("orderPaymentStatus") == "FULLY_REFUNDED":
                 continue
@@ -456,15 +513,35 @@ def sales():
             v = lambda k: float((s.get(k) or {}).get("value", 0))
             sold = v("priceSubtotal") + v("deliveryCost") - abs(v("priceDiscount")) - abs(v("deliveryDiscount"))
             fee = float((o.get("totalMarketplaceFee") or {}).get("value", 0))
-            out.append({"title": ", ".join(i.get("title", "") for i in o.get("lineItems", [])),
+            out.append({"order": o.get("orderId"), "title": ", ".join(i.get("title", "") for i in o.get("lineItems", [])),
                         "date": o.get("creationDate", ""), "sold": round(sold, 2), "fee": round(fee, 2),
                         "kept": round(sold - fee, 2)})
         offset += 200
         if offset >= int(j.get("total", 0)):
             break
     out.sort(key=lambda x: x["date"], reverse=True)
-    return jsonify(sales=out, sold=round(sum(x["sold"] for x in out), 2), fees=round(sum(x["fee"] for x in out), 2),
-                   kept=round(sum(x["kept"] for x in out), 2))
+    state, other = "ok", 0
+    try:
+        costs = label_costs()
+    except (Problem, requests.RequestException):
+        costs, state = None, "error"
+    if costs is None and state == "ok":
+        state = "connect"
+    by_order = {x["order"]: x for x in out}
+    for x in out:
+        x["label"] = 0
+    for order, cost in costs or []:
+        if order in by_order:
+            by_order[order]["label"] += cost
+        elif not order or order in known:  # a label for a sale from before the start date isn't counted
+            other += cost
+    for x in out:
+        x["label"] = round(x["label"], 2)
+        x["kept"] = round(x["kept"] - x["label"], 2)
+    total = lambda k: sum(x[k] for x in out)
+    return jsonify(sales=out, sold=round(total("sold"), 2), fees=round(total("fee"), 2), labelState=state,
+                   labels=round(total("label") + other, 2), otherLabels=round(other, 2),
+                   kept=round(total("kept") - other, 2))
 
 
 if __name__ == "__main__":
