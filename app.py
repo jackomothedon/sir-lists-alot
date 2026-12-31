@@ -1,6 +1,6 @@
 """Sir Lists-a-Lot: list raw cards on eBay from a phone.
 All keys come from Render's Environment settings. Never put them in this file."""
-import base64, hmac, os, re, threading, time, urllib.parse
+import base64, hmac, os, re, threading, time, urllib.parse, zipfile
 import xml.etree.ElementTree as ET
 from datetime import timedelta
 
@@ -15,6 +15,10 @@ SCOPES = " ".join("https://api.ebay.com/oauth/api_scope" + s for s in
 CATEGORY = {"sports": "261328", "pokemon": "183454"}
 # Sales are counted from midnight Pacific on this day, when the first cards went up.
 SALES_START = "2026-12-29T08:00:00.000Z"
+# New pack photos, in listing order. The Aura Seeker 3-pack photo is used twice on purpose.
+PACK_ZIP = os.path.join(HERE, "pack_photos.zip")
+PACKS = [("PKM-M7-4PK", "Aura Seeker", ["aura_1.jpg", "aura_2.jpg", "aura_1.jpg"]),
+         ("PKM-M4-4PK", "Ninja Spinner", ["ninja_1.jpg", "ninja_2.jpg", "ninja_3.jpg"])]
 PASSWORD = os.environ.get("APP_PASSWORD", "")
 
 app = Flask(__name__, static_folder=None)
@@ -324,28 +328,117 @@ def publish():
 
 
 # ---------- what's live and what sold ----------
-@app.get("/api/live")
-def live():
-    ns = "{urn:ebay:apis:eBLBaseComponents}"
-    xml = ('<?xml version="1.0" encoding="utf-8"?><GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents">'
-           '<ActiveList><Include>true</Include><Pagination><EntriesPerPage>100</EntriesPerPage><PageNumber>1</PageNumber>'
-           '</Pagination></ActiveList></GetMyeBaySellingRequest>')
+NS = "{urn:ebay:apis:eBLBaseComponents}"
+
+
+def trading(call, inner):
+    xml = ('<?xml version="1.0" encoding="utf-8"?><' + call + 'Request xmlns="urn:ebay:apis:eBLBaseComponents">' +
+           inner + "</" + call + "Request>")
     r = requests.post("https://api.ebay.com/ws/api.dll", data=xml.encode(), timeout=45, headers={
-        "X-EBAY-API-CALL-NAME": "GetMyeBaySelling", "X-EBAY-API-SITEID": "0", "Content-Type": "text/xml",
+        "X-EBAY-API-CALL-NAME": call, "X-EBAY-API-SITEID": "0", "Content-Type": "text/xml",
         "X-EBAY-API-COMPATIBILITY-LEVEL": "1193", "X-EBAY-API-IAF-TOKEN": access()})
     try:
         root = ET.fromstring(r.content)
     except ET.ParseError:
-        raise Problem("eBay's list of live cards didn't load. Try again.", 502)
-    if root.findtext(ns + "Ack") not in ("Success", "Warning"):
-        raise Problem("eBay said: " + (root.findtext(".//" + ns + "LongMessage") or "couldn't load your listings"), 502)
+        raise Problem("eBay didn't answer properly. Try again.", 502)
+    if root.findtext(NS + "Ack") not in ("Success", "Warning"):
+        raise Problem("eBay said: " + (root.findtext(".//" + NS + "LongMessage") or "something went wrong"), 502)
+    return root
+
+
+def app_offer(item_id, sku):
+    """The offer behind a live listing, or None if it wasn't listed by Sir Lists-a-Lot."""
+    if sku:
+        skus = [sku] if re.fullmatch(r"[A-Za-z0-9_-]{1,50}", sku) else []
+    else:
+        j = ebay("GET", "/inventory/v1/inventory_item", params={"limit": 100, "offset": 0})
+        skus = [i["sku"] for i in j.get("inventoryItems", []) if i.get("sku")]
+    for k in skus:
+        o = find_offer(k)
+        if o and str((o.get("listing") or {}).get("listingId")) == item_id:
+            return o
+    return None
+
+
+@app.post("/api/price")
+def change_price():
+    j = request.get_json(silent=True) or {}
+    item_id, sku = str(j.get("id", "")), str(j.get("sku") or "")
+    if not re.fullmatch(r"\d{1,20}", item_id):
+        raise Problem("Something went wrong with that listing. Reload and try again.")
+    try:
+        price = round(float(j.get("price", "")), 2)
+    except (TypeError, ValueError):
+        price = 0
+    if not 0.99 <= price <= 5000:
+        raise Problem("The price needs to be between $0.99 and $5,000.")
+    value = "%.2f" % price
+    o = app_offer(item_id, sku)
+    if not o:
+        trading("ReviseInventoryStatus", "<InventoryStatus><ItemID>" + item_id + "</ItemID><StartPrice>" + value +
+                "</StartPrice></InventoryStatus>")
+        return jsonify(price=price, ship=None)
+    old = float(o["pricingSummary"]["price"]["value"])
+    ship = None
+    if (old < 20) != (price < 20):
+        item = ebay("GET", "/inventory/v1/inventory_item/" + o["sku"])
+        if price >= 20 or item.get("condition") != "LIKE_NEW":  # LIKE_NEW is graded, which always goes by parcel
+            ship = ship_policy(price)
+    if ship:
+        body = {k: v for k, v in o.items() if k not in ("offerId", "status", "listing")}
+        body["pricingSummary"] = dict(o["pricingSummary"], price={"value": value, "currency": "USD"})
+        body["listingPolicies"] = dict(o["listingPolicies"], fulfillmentPolicyId=ship["fulfillmentPolicyId"])
+        ebay("PUT", "/inventory/v1/offer/" + o["offerId"], json=body)
+    else:
+        r = ebay("POST", "/inventory/v1/bulk_update_price_quantity", ok=(200, 207), json={"requests": [
+            {"offers": [{"offerId": o["offerId"], "price": {"value": value, "currency": "USD"}}]}]})
+        for a in r.get("responses", []):
+            if a.get("statusCode") != 200:
+                raise Problem("eBay said: " + " ".join(e.get("message", "") for e in a.get("errors", [])), 502)
+    return jsonify(price=price, ship=ship and ship["name"])
+
+
+@app.get("/api/packs")
+def packs_ready():
+    return jsonify(ready=os.path.exists(PACK_ZIP))
+
+
+@app.post("/api/packs")
+def swap_packs():
+    if not os.path.exists(PACK_ZIP):
+        raise Problem("The pack photos aren't in the app. Upload pack_photos.zip to GitHub.", 404)
+    done = []
+    with zipfile.ZipFile(PACK_ZIP) as z:
+        for sku, label, names in PACKS:
+            old = ebay("GET", "/inventory/v1/inventory_item/" + sku, missing=True)
+            if not old:
+                raise Problem("Couldn't find the " + label + " listing.", 404)
+            urls = {}
+            for n in dict.fromkeys(names):
+                with z.open(n) as f:
+                    urls[n] = upload(f)
+            # eBay replaces the whole record, so everything except the photos goes back as it was.
+            item = {k: old[k] for k in ("condition", "conditionDescription", "conditionDescriptors",
+                                        "packageWeightAndSize") if old.get(k)}
+            item["product"] = dict(old["product"], imageUrls=[urls[n] for n in names])
+            item["availability"] = {"shipToLocationAvailability": {
+                "quantity": old["availability"]["shipToLocationAvailability"]["quantity"]}}
+            ebay("PUT", "/inventory/v1/inventory_item/" + sku, json=item)
+            done.append(label)
+    return jsonify(done=done)
+
+
+@app.get("/api/live")
+def live():
+    root = trading("GetMyeBaySelling", "<ActiveList><Include>true</Include><Pagination><EntriesPerPage>100"
+                   "</EntriesPerPage><PageNumber>1</PageNumber></Pagination></ActiveList>")
     out = []
-    active = root.find(ns + "ActiveList")
-    for it in (active.iter(ns + "Item") if active is not None else []):
-        price = it.findtext(ns + "SellingStatus/" + ns + "CurrentPrice") or it.findtext(ns + "BuyItNowPrice") or "0"
-        out.append({"id": it.findtext(ns + "ItemID"), "title": it.findtext(ns + "Title"), "price": float(price),
-                    "photo": it.findtext(ns + "PictureDetails/" + ns + "GalleryURL") or ""})
-    total = active.findtext(ns + "PaginationResult/" + ns + "TotalNumberOfEntries") if active is not None else None
+    active = root.find(NS + "ActiveList")
+    for it in (active.iter(NS + "Item") if active is not None else []):
+        price = it.findtext(NS + "SellingStatus/" + NS + "CurrentPrice") or it.findtext(NS + "BuyItNowPrice") or "0"
+        out.append({"id": it.findtext(NS + "ItemID"), "title": it.findtext(NS + "Title"), "price": float(price),
+                    "sku": it.findtext(NS + "SKU") or "", "photo": it.findtext(NS + "PictureDetails/" + NS + "GalleryURL") or ""})
+    total = active.findtext(NS + "PaginationResult/" + NS + "TotalNumberOfEntries") if active is not None else None
     return jsonify(items=out, total=int(total or len(out)))
 
 
